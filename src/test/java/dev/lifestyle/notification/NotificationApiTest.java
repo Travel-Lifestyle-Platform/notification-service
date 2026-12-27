@@ -155,8 +155,10 @@ class NotificationApiTest {
 	@Test
 	void topicsOffAreDroppedAndQuietHoursWaitForTheMorning() throws Exception {
 		Person p = new Person();
-		// Quiet all day except one minute that has passed: everything is held.
-		p.json(put("/profile"), "{\"quietFrom\":\"00:00\",\"quietTo\":\"23:59\",\"morning\":\"00:00\",\"topics\":[\"FINANCE\",\"TRAVEL\"],\"zone\":\"UTC\"}")
+		// Quiet from an hour ago to an hour from now (whatever the time of day): everything is held.
+		java.time.LocalTime now = java.time.LocalTime.now(java.time.ZoneOffset.UTC).withSecond(0).withNano(0);
+		p.json(put("/profile"), "{\"quietFrom\":\"" + now.minusHours(1) + "\",\"quietTo\":\"" + now.plusHours(1)
+				+ "\",\"morning\":\"00:00\",\"topics\":[\"FINANCE\",\"TRAVEL\"],\"zone\":\"UTC\"}")
 			.andExpect(status().isNoContent());
 		String path = "/push/" + UUID.randomUUID();
 		p.json(post("/subscriptions"), sub("http://127.0.0.1:" + PORT.get() + path)).andExpect(status().isNoContent());
@@ -172,6 +174,21 @@ class NotificationApiTest {
 		notifications.morning();
 		assertThat(PUSHED.stream().filter(s -> s.startsWith(path))).hasSize(1);
 		p.call(get("/cards")).andExpect(jsonPath("$.length()").value(2));
+	}
+
+	@Test
+	void aNudgeWithTheSameKeyReplacesTheCardAndOneWithoutTextTakesItAway() throws Exception {
+		Person p = new Person();
+		p.never();
+		p.nudge(UUID.randomUUID(), "SHOPPING", "Time to buy: milk, bread", "due:today");
+		await(() -> db.sql("SELECT count(*) FROM notification.nudge WHERE identity_id = ?").param(p.identityId).query(Long.class).single() == 1);
+		p.nudge(UUID.randomUUID(), "SHOPPING", "Time to buy: bread", "due:today");
+		await(() -> db.sql("SELECT count(*) FROM notification.nudge WHERE identity_id = ?").param(p.identityId).query(Long.class).single() == 2);
+		p.call(get("/cards")).andExpect(jsonPath("$.length()").value(1)).andExpect(jsonPath("$[0].text").value("Time to buy: bread"));
+		p.nudge(UUID.randomUUID(), "SHOPPING", null, "due:today");
+		await(() -> db.sql("SELECT count(*) FROM notification.nudge WHERE identity_id = ? AND dismissed_at IS NULL").param(p.identityId)
+			.query(Long.class).single() == 0);
+		p.call(get("/cards")).andExpect(jsonPath("$.length()").value(0));
 	}
 
 	@Test
@@ -228,9 +245,14 @@ class NotificationApiTest {
 		}
 
 		void nudge(UUID eventId, String topic, String text) {
+			nudge(eventId, topic, text, null);
+		}
+
+		void nudge(UUID eventId, String topic, String text, String key) {
 			String body = "{\"eventId\":\"" + eventId + "\",\"type\":\"nudge.ready\",\"version\":1,\"identityId\":\"" + identityId
-					+ "\",\"data\":{\"recipient\":\"" + identityId + "\",\"text\":\"" + text + "\",\"topic\":\"" + topic
-					+ "\",\"expiresAt\":\"" + Instant.now().plusSeconds(3600) + "\",\"url\":\"/finance\"}}";
+					+ "\",\"data\":{\"recipient\":\"" + identityId + "\",\"text\":" + (text == null ? "null" : "\"" + text + "\"")
+					+ ",\"topic\":\"" + topic + "\",\"expiresAt\":\"" + Instant.now().plusSeconds(3600) + "\",\"url\":\"/finance\""
+					+ (key == null ? "" : ",\"key\":\"" + key + "\"") + "}}";
 			rabbit.send("finance", "nudge.ready.v1", MessageBuilder.withBody(body.getBytes(StandardCharsets.UTF_8))
 				.setContentType(MessageProperties.CONTENT_TYPE_JSON).build());
 		}

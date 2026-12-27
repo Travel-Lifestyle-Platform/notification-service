@@ -47,7 +47,7 @@ class Notifications {
 	}
 
 	/** {@code nudge.ready} data (ADR-022/023). */
-	record Nudge(UUID recipient, String text, String topic, Instant expiresAt, String url) {
+	record Nudge(UUID recipient, String text, String topic, Instant expiresAt, String url, String key) {
 	}
 
 	private static final Logger log = LoggerFactory.getLogger(Notifications.class);
@@ -125,11 +125,23 @@ class Notifications {
 
 	// --- nudges -------------------------------------------------------------------------------------------------
 
-	/** A nudge arrives: dropped if its topic is off; held in quiet hours; otherwise pushed now. Repeated events change nothing. */
+	/**
+	 * A nudge arrives: dropped if its topic is off; held in quiet hours; otherwise pushed now. Repeated events change nothing.
+	 * With a key it replaces the person's earlier card with that key; with a key and no text it only takes that card away.
+	 */
 	@Transactional
 	void receive(UUID eventId, Nudge n) {
-		if (n.recipient() == null || n.text() == null || n.topic() == null || !TOPICS.contains(n.topic())) {
+		boolean withdraw = n.key() != null && (n.text() == null || n.text().isBlank());
+		if (n.recipient() == null || (n.text() == null && !withdraw) || n.topic() == null || !TOPICS.contains(n.topic())
+				|| (n.key() != null && n.key().length() > 200)) {
 			throw new IllegalArgumentException("not a nudge");
+		}
+		if (n.key() != null) {
+			db.sql("UPDATE notification.nudge SET dismissed_at = now() WHERE identity_id = ? AND nudge_key = ? AND dismissed_at IS NULL AND nudge_id <> ?")
+				.params(n.recipient(), n.key(), eventId).update();
+		}
+		if (withdraw) {
+			return;
 		}
 		Profile p = profile(n.recipient());
 		if (!p.topics().contains(n.topic())) {
@@ -142,9 +154,9 @@ class Notifications {
 		boolean quiet = quiet(p, clock.instant());
 		String text = n.text().length() > 500 ? n.text().substring(0, 500) : n.text();
 		int fresh = db.sql("""
-				INSERT INTO notification.nudge (nudge_id, identity_id, topic, text, url, expires_at, held)
-				VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
-				""").params(eventId, n.recipient(), n.topic(), text, safeUrl(n.url()), java.sql.Timestamp.from(expires), quiet).update();
+				INSERT INTO notification.nudge (nudge_id, identity_id, topic, text, url, expires_at, held, nudge_key)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+				""").params(eventId, n.recipient(), n.topic(), text, safeUrl(n.url()), java.sql.Timestamp.from(expires), quiet, n.key()).update();
 		if (fresh == 1 && !quiet) {
 			pushTo(n.recipient(), title(n.topic()), text, safeUrl(n.url()));
 			db.sql("UPDATE notification.nudge SET pushed_at = now() WHERE nudge_id = ?").param(eventId).update();
